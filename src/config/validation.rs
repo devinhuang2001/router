@@ -324,6 +324,13 @@ impl ConfigValidator {
                 decode_policy,
                 discovery_address: _,
             } => {
+                if prefill_urls.iter().any(|(url, _)| crate::backend::detect::is_ipc_url(url))
+                    || decode_urls.iter().any(|url| crate::backend::detect::is_ipc_url(url))
+                {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: "experimental IPC supports regular worker pools only".into(),
+                    });
+                }
                 // Only require URLs if service discovery is disabled
                 if !has_service_discovery {
                     if prefill_urls.is_empty() {
@@ -396,6 +403,11 @@ impl ConfigValidator {
                 if worker_urls.len() != 1 {
                     return Err(ConfigError::ValidationFailed {
                         reason: "OpenAI mode requires exactly one --worker-urls entry".to_string(),
+                    });
+                }
+                if crate::backend::detect::is_ipc_url(&worker_urls[0]) {
+                    return Err(ConfigError::ValidationFailed {
+                        reason: "experimental IPC supports regular worker pools only".into(),
                     });
                 }
                 // Validate URL format
@@ -882,6 +894,12 @@ impl ConfigValidator {
                     value: url.clone(),
                     reason: "URL cannot be empty".to_string(),
                 });
+            }
+
+            if crate::backend::detect::is_ipc_url(url) {
+                crate::backend::grpc_connect_uri(url)
+                    .map_err(|reason| ConfigError::ValidationFailed { reason })?;
+                continue;
             }
 
             let scheme_ok = url.starts_with("http://")
