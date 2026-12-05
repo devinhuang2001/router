@@ -19,7 +19,39 @@ pub enum WorkerPoolKind {
 
 /// True when the operator marked this worker as a vLLM rust gRPC endpoint.
 pub fn is_grpc_url(url: &str) -> bool {
-    url.starts_with("grpc://")
+    url.starts_with("grpc://") || is_ipc_url(url)
+}
+
+/// Experimental inference transport over a local Unix domain socket.
+/// This is not the ZMQ KV-event transport.
+pub fn is_ipc_url(url: &str) -> bool {
+    url.starts_with("grpc+unix://")
+}
+
+// Keep local sockets an explicit operator opt-in. Only simple, absolute
+// socket names directly below the configured directory are accepted.
+fn ipc_connect_uri(url: &str, directory: Option<&std::path::Path>) -> Result<String, String> {
+    use std::path::{Component, Path};
+    if !cfg!(unix) {
+        return Err("local IPC workers require Unix".into());
+    }
+    let directory = directory.ok_or("set VLLM_ROUTER_IPC_SOCKET_DIR to enable local IPC")?;
+    let raw = url.strip_prefix("grpc+unix://").ok_or("not an IPC URL")?;
+    let path = Path::new(raw);
+    if !directory.is_absolute() || !path.is_absolute()
+        || raw.contains(['@', '?', '#', '%', '\\'])
+        || raw.chars().any(char::is_control)
+        || raw.ends_with('/')
+        || raw.split('/').any(|part| matches!(part, "." | ".."))
+        || directory.components().any(|part| matches!(part, Component::ParentDir))
+        || path.parent() != Some(directory)
+        || path.file_name().is_none()
+    {
+        return Err("IPC URL must name a socket directly inside VLLM_ROUTER_IPC_SOCKET_DIR".into());
+    }
+    // Tonic 0.14 supports unix:// paths natively. Keep the full path as the
+    // channel-cache key; do not alias distinct sockets to a dummy authority.
+    Ok(format!("unix://{raw}"))
 }
 
 /// Classify a worker URL list. Empty → `Ok(None)`. Mixed schemes → `Err`.
@@ -30,6 +62,9 @@ pub fn classify_worker_urls(urls: &[String]) -> Result<Option<WorkerPoolKind>, S
             return Err(format!(
                 "grpcs:// workers require tonic TLS support, which is not enabled yet: {url}"
             ));
+        }
+        if is_ipc_url(url) {
+            grpc_connect_uri(url)?;
         }
         let next = if is_grpc_url(url) {
             WorkerPoolKind::Grpc
@@ -75,6 +110,10 @@ pub fn parse_dp_rank(url: &str) -> Option<u32> {
 
 /// Tonic connect URI (`http://host:port` h2c).
 pub fn grpc_connect_uri(url: &str) -> Result<String, String> {
+    if is_ipc_url(url) {
+        let directory = std::env::var_os("VLLM_ROUTER_IPC_SOCKET_DIR");
+        return ipc_connect_uri(url, directory.as_deref().map(std::path::Path::new));
+    }
     let base = strip_dp_suffix(url);
     if let Some(rest) = base.strip_prefix("grpc://") {
         Ok(format!("http://{rest}"))
@@ -159,6 +198,31 @@ mod tests {
             classify_worker_urls(&["http://a:8000".into(), "grpc://a:50051".into()]).unwrap_err();
         assert!(err.contains("mixed"));
         assert!(err.contains("grpc://a:50051"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_urls_require_an_explicit_directory_and_simple_socket_names() {
+        let directory = std::path::Path::new("/run/vllm");
+        assert!(is_grpc_url("grpc+unix:///run/vllm/worker.sock"));
+        assert_eq!(
+            ipc_connect_uri("grpc+unix:///run/vllm/worker.sock", Some(directory)).unwrap(),
+            "unix:///run/vllm/worker.sock"
+        );
+        assert!(ipc_connect_uri("grpc+unix:///run/vllm/worker.sock", None).is_err());
+        for url in [
+            "grpc+unix://run/vllm/worker.sock",
+            "grpc+unix:///run/other/worker.sock",
+            "grpc+unix:///run/vllm/../other.sock",
+            "grpc+unix:///run/vllm/./worker.sock",
+            "grpc+unix:///run/vllm/worker.sock@2",
+            "grpc+unix:///run/vllm/worker.sock?x=1",
+            "grpc+unix:///run/vllm/worker.sock#x",
+            "grpc+unix:///run/vllm/worker%2esock",
+            "grpc+unix:///run/vllm/",
+        ] {
+            assert!(ipc_connect_uri(url, Some(directory)).is_err(), "{url}");
+        }
     }
 
     #[test]
